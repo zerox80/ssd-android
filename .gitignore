@@ -1,0 +1,5 @@
+core/target/
+build/
+*.apk
+*.idsig
+test.keystore

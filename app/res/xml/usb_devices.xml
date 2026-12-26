@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Samsung T7 (04e8:4001): Android offers the app when it is plugged in.
+         Other drives can be opened from within the app. -->
+    <usb-device vendor-id="1256" product-id="16385" />
+</resources>
