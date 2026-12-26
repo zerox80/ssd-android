@@ -18,6 +18,10 @@ SSD Reader bypasses the system mount. It talks to the drive through Android's US
 - **No third-party libraries.** Neither the Rust core nor the Java code has external dependencies.
 - **Leaves mounted drives alone.** If Android has already mounted a USB drive, the app does not take it away.
 
+## Download
+
+Get the APK from the [releases page](https://github.com/zerox80/ssd-android/releases). It needs a 64-bit ARM phone with Android 10 or newer. Open the file on your phone and allow the installation when Android asks.
+
 ## Usage
 
 1. Plug in the drive and open SSD Reader.
@@ -51,7 +55,7 @@ The build script runs on Windows and does not use Gradle. You need:
 .\build.ps1 -Sdk C:\path\to\android-sdk -Jdk C:\path\to\jdk
 ```
 
-The result is `ssd-reader.apk`, signed with a test key that is created on the first build.
+The result is `ssd-reader.apk`, signed with a test key that is created on the first build. Your key differs from the one used for the releases, so uninstall one version before you install the other.
 
 Run the tests of the Rust core with:
 
