@@ -1,6 +1,6 @@
 //! An open drive with its exFAT partition.
 
-use crate::{block::BlockRead, exfat::Volume, partition, scsi::Pipe, scsi::UsbDisk, Result};
+use crate::{block::BlockDev, exfat::Volume, partition, scsi::Pipe, scsi::UsbDisk, Result};
 use std::sync::Arc;
 
 pub struct Session<P: Pipe + 'static> {
@@ -11,9 +11,16 @@ pub struct Session<P: Pipe + 'static> {
 impl<P: Pipe + 'static> Session<P> {
     pub fn open(pipe: P, max_transfer: usize) -> Result<Self> {
         let disk = Arc::new(UsbDisk::open(pipe, max_transfer)?);
-        let dev: Arc<dyn BlockRead> = disk.clone();
+        let dev: Arc<dyn BlockDev> = disk.clone();
         let volume = Arc::new(Volume::open(partition::find_exfat(&dev)?)?);
         Ok(Session { disk, volume })
+    }
+}
+
+impl<P: Pipe + 'static> Session<P> {
+    /// Ends every access at once, including a check that is still running.
+    pub fn close(&self) {
+        self.disk.close();
     }
 }
 

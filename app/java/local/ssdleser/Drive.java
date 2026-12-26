@@ -67,6 +67,11 @@ final class Drive {
     final long size;
     final boolean dirty;
 
+    /** The check before writing is running. */
+    private boolean checking;
+    /** Why writing is not possible, or null. */
+    private String writeProblem;
+
     private Drive(String deviceName, UsbDeviceConnection connection, long id) throws IOException {
         this.deviceName = deviceName;
         this.connection = connection;
@@ -136,6 +141,7 @@ final class Drive {
         prefs(context).edit().putString("opened", attachKey(context, device)).apply();
         Log.i(TAG, "opened in " + (SystemClock.elapsedRealtime() - start) + " ms, " + current.size + " bytes");
         rootsChanged(context);
+        if (writingWanted(context)) current.startWriting(context);
         return current;
     }
 
@@ -158,7 +164,13 @@ final class Drive {
         }
     }
 
-    static synchronized void close(Context context) {
+    /** Saves everything and closes the drive, so that it can be unplugged. */
+    static synchronized void disconnect(Context context) throws IOException {
+        if (current != null) current.stopWriting();
+        close(context);
+    }
+
+    private static synchronized void close(Context context) {
         prefs(context).edit().remove("opened").apply();
         if (current == null) return;
         Drive old = current;
@@ -219,6 +231,129 @@ final class Drive {
 
     private static void rootsChanged(Context context) {
         context.getContentResolver().notifyChange(DocumentsContract.buildRootsUri(AUTHORITY), null);
+    }
+
+    // ---- Writing ----
+
+    /** The user allows writing once; that holds until they turn it off. */
+    static boolean writingWanted(Context context) {
+        return prefs(context).getBoolean("write", false);
+    }
+
+    void allowWriting(Context context, boolean allow) throws IOException {
+        if (!allow) stopWriting();
+        prefs(context).edit().putBoolean("write", allow).apply();
+        if (allow) startWriting(context);
+        rootsChanged(context);
+    }
+
+    private synchronized void startWriting(Context context) {
+        if (checking || writable()) return;
+        checking = true;
+        writeProblem = null;
+        new Thread(() -> {
+            long start = SystemClock.elapsedRealtime();
+            String problem = null;
+            try {
+                int unused = Core.enableWriting(id);
+                Log.i(TAG, "check: " + Core.checkedFolders(id) + " folders, " + unused + " lost clusters, "
+                        + (SystemClock.elapsedRealtime() - start) + " ms");
+                // The user may have changed their mind in the meantime.
+                if (!writingWanted(context)) Core.finish(id);
+            } catch (IOException e) {
+                problem = e.getMessage();
+                Log.w(TAG, "check: " + problem);
+            }
+            synchronized (this) {
+                checking = false;
+                writeProblem = problem;
+                notifyAll();
+            }
+            rootsChanged(context);
+            childrenChanged(context, "/");
+        }, "ssd-check").start();
+    }
+
+    private void stopWriting() throws IOException {
+        if (!writable()) return;
+        if (Core.openWriters(id) > 0) {
+            throw new IOException("A file is still being saved. Try again in a moment.");
+        }
+        Core.finish(id);
+    }
+
+    synchronized boolean checking() {
+        return checking;
+    }
+
+    synchronized String writeProblem() {
+        return writeProblem;
+    }
+
+    synchronized void noteProblem(String problem) {
+        writeProblem = problem;
+    }
+
+    int checkedFolders() {
+        try {
+            return Core.checkedFolders(id);
+        } catch (IOException e) {
+            return 0;
+        }
+    }
+
+    /** -1 while writing is off. */
+    long freeSpace() {
+        try {
+            return Core.freeSpace(id);
+        } catch (IOException e) {
+            return -1;
+        }
+    }
+
+    boolean writable() {
+        return freeSpace() >= 0;
+    }
+
+    /** Creates an empty file or folder, with a number in its name if needed. */
+    String create(String parent, String name, boolean directory) throws IOException {
+        waitForCheck();
+        int dot = directory ? -1 : name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String extension = dot > 0 ? name.substring(dot) : "";
+        for (int i = 0; i < 100; i++) {
+            String candidate = i == 0 ? name : base + " (" + i + ")" + extension;
+            byte[] created = Core.create(id, utf8(parent), utf8(candidate), directory);
+            if (created != null) return new String(created, StandardCharsets.UTF_8);
+        }
+        throw new IOException("Already exists");
+    }
+
+    long openNew(String path) throws IOException {
+        waitForCheck();
+        return Core.openNew(id, utf8(path));
+    }
+
+    private synchronized void waitForCheck() throws IOException {
+        long end = SystemClock.elapsedRealtime() + 60_000;
+        while (checking) {
+            long left = end - SystemClock.elapsedRealtime();
+            if (left <= 0) throw new IOException("The drive is still being checked. Try again in a moment.");
+            try {
+                wait(left);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted");
+            }
+        }
+        if (!writable()) {
+            throw new IOException(writeProblem != null ? writeProblem : "Writing is turned off in SSD Reader");
+        }
+    }
+
+    static void childrenChanged(Context context, String path) {
+        context.getContentResolver().notifyChange(
+                DocumentsContract.buildChildDocumentsUri(AUTHORITY, path), null);
     }
 
     // ---- Reading ----

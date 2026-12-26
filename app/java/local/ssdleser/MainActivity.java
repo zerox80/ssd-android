@@ -33,8 +33,10 @@ public final class MainActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextView status;
     private Button primary;
+    private Button writing;
     private Button disconnect;
-    private boolean opening;
+    /** The drive is being opened or closed in the background. */
+    private boolean busy;
     private long waitUntil;
 
     private final BroadcastReceiver usbEvents = new BroadcastReceiver() {
@@ -79,7 +81,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!opening && waitUntil == 0) refresh(null);
+        if (!busy && waitUntil == 0) refresh(null);
     }
 
     @Override
@@ -129,12 +131,14 @@ public final class MainActivity extends Activity {
         primary = new Button(this);
         box.addView(primary, new LinearLayout.LayoutParams(dp(260), LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        writing = new Button(this);
+        box.addView(writing, new LinearLayout.LayoutParams(dp(260), LinearLayout.LayoutParams.WRAP_CONTENT));
+
         disconnect = new Button(this);
         disconnect.setText("Disconnect");
-        disconnect.setOnClickListener(v -> {
-            Drive.close(this);
-            refresh("Disconnected. You can unplug the drive now.");
-        });
+        Context app = getApplicationContext();
+        disconnect.setOnClickListener(v -> run("Saving …", "Disconnected. You can unplug the drive now.",
+                () -> Drive.disconnect(app)));
         box.addView(disconnect, new LinearLayout.LayoutParams(dp(260), LinearLayout.LayoutParams.WRAP_CONTENT));
         return box;
     }
@@ -153,24 +157,66 @@ public final class MainActivity extends Activity {
     private void refresh(String message) {
         waitUntil = 0;
         main.removeCallbacks(tick);
+        main.removeCallbacks(progress);
         Drive drive = Drive.current();
         UsbDevice device = Drive.find(this);
         disconnect.setVisibility(drive != null ? View.VISIBLE : View.GONE);
+        writing.setVisibility(drive != null ? View.VISIBLE : View.GONE);
         if (drive != null) {
-            String text = drive.label + "\n" + Formatter.formatFileSize(this, drive.size) + ", read-only";
-            if (drive.dirty) {
+            long free = drive.freeSpace();
+            String text = drive.label + "\n" + Formatter.formatFileSize(this, drive.size);
+            if (drive.checking()) {
+                text += "\n\nChecking the drive before writing …\n" + drive.checkedFolders() + " folders so far";
+                main.postDelayed(progress, 500);
+            } else if (free >= 0) {
+                text += ", " + Formatter.formatFileSize(this, free) + " free\n\nYou can add new files and folders. "
+                        + "Tap Disconnect before you unplug the drive.";
+            } else {
+                text += ", read-only";
+            }
+            if (drive.writeProblem() != null) {
+                text += "\n\n" + drive.writeProblem()
+                        + "\n\nIf this happens again, let Windows check the drive for errors.";
+            }
+            boolean on = Drive.writingWanted(this);
+            writing.setText(on ? "Switch to read-only" : "Allow writing");
+            writing.setOnClickListener(v -> {
+                if (on) setWriting(drive, false); else askForWriting(drive);
+            });
+            if (drive.dirty && free < 0 && !drive.checking()) {
                 text += "\n\nThe drive is marked as not cleanly ejected. Android's aborted "
                         + "check can cause this. It does not mean that files are damaged.";
             }
             status.setText(message != null ? message : text);
             button("Open in Files", v -> showFiles());
         } else if (device != null) {
-            status.setText(message != null ? message : "USB drive found.\nThe app only reads and changes nothing.");
+            status.setText(message != null ? message : "USB drive found.");
             button("Open drive", v -> requestAndBegin(device));
         } else {
             status.setText(message != null ? message : "No USB drive found. Plug in your SSD.");
             button(null, null);
         }
+    }
+
+    private final Runnable progress = () -> {
+        if (!busy && waitUntil == 0) refresh(null);
+    };
+
+    private void askForWriting(Drive drive) {
+        new AlertDialog.Builder(this)
+                .setTitle("Allow writing?")
+                .setMessage("You can then create folders and save new files. Existing files are never changed, "
+                        + "renamed or deleted. The app checks the whole drive first.\n\n"
+                        + "This feature is new. Back up important files first, "
+                        + "and always tap Disconnect before you unplug the drive.")
+                .setPositiveButton("Allow", (d, w) -> setWriting(drive, true))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void setWriting(Drive drive, boolean allow) {
+        Context app = getApplicationContext();
+        run("One moment …", null, () -> drive.allowWriting(app, allow));
     }
 
     private void requestAndBegin(UsbDevice device) {
@@ -186,7 +232,7 @@ public final class MainActivity extends Activity {
     }
 
     private void begin(UsbDevice device) {
-        if (opening || Drive.current() != null) {
+        if (busy || Drive.current() != null) {
             refresh(null);
             return;
         }
@@ -205,6 +251,7 @@ public final class MainActivity extends Activity {
         } else if (wait > 0) {
             waitUntil = System.nanoTime() + wait * 1_000_000;
             disconnect.setVisibility(View.GONE);
+            writing.setVisibility(View.GONE);
             button("Cancel", v -> refresh(null));
             main.removeCallbacks(tick);
             tick.run();
@@ -231,31 +278,42 @@ public final class MainActivity extends Activity {
     };
 
     private void openNow(UsbDevice device) {
-        opening = true;
-        status.setText("Opening drive …");
-        button(null, null);
         Context app = getApplicationContext();
+        run("Opening drive …", null, () -> Drive.open(app, device));
+    }
+
+    private interface Work {
+        void run() throws IOException;
+    }
+
+    /** Runs {@code work} in the background and shows how it went. */
+    private void run(String during, String after, Work work) {
+        busy = true;
+        status.setText(during);
+        button(null, null);
+        writing.setVisibility(View.GONE);
+        disconnect.setVisibility(View.GONE);
         new Thread(() -> {
-            String problem = null;
+            String result = after;
             try {
-                Drive.open(app, device);
+                work.run();
             } catch (IOException | RuntimeException e) {
-                Log.w(Drive.TAG, "open failed", e);
-                problem = "That did not work:\n" + e.getMessage();
+                Log.w(Drive.TAG, "failed", e);
+                result = "That did not work:\n" + e.getMessage();
             }
-            String message = problem;
+            String message = result;
             main.post(() -> {
-                opening = false;
+                busy = false;
                 if (!isDestroyed()) refresh(message);
             });
-        }, "ssd-open").start();
+        }, "ssd-work").start();
     }
 
     private void showFiles() {
         Intent view = new Intent(Intent.ACTION_VIEW)
                 .setDataAndType(DocumentsContract.buildRootUri(Drive.AUTHORITY, Drive.ROOT_ID),
                         DocumentsContract.Root.MIME_TYPE_ITEM)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         try {
             startActivity(view);
         } catch (ActivityNotFoundException e) {

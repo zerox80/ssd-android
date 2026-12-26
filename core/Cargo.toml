@@ -1,9 +1,9 @@
 [package]
 name = "ssdcore"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
-description = "Read-only exFAT core for USB drives, without third-party dependencies"
+description = "exFAT core for USB drives, without third-party dependencies"
 
 [lib]
 crate-type = ["rlib", "cdylib"]

@@ -117,8 +117,32 @@ impl Pipe for UsbFs {
         Ok(done)
     }
 
+    fn send_data(&mut self, data: &[u8]) -> Result<usize, PipeError> {
+        const ENOMEM: i32 = 12;
+        let mut done = 0;
+        while done < data.len() {
+            let want = self.chunk.min(data.len() - done);
+            // The kernel only reads from this buffer.
+            match self.bulk(self.ep_out, data[done..].as_ptr().cast_mut(), want) {
+                Ok(n) => {
+                    done += n;
+                    if n < want {
+                        break;
+                    }
+                }
+                Err(PipeError::Os(ENOMEM)) if self.chunk > 16 << 10 => self.chunk /= 2,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+
     fn clear_halt_in(&mut self) -> Result<(), PipeError> {
         self.clear_halt(self.ep_in)
+    }
+
+    fn clear_halt_out(&mut self) -> Result<(), PipeError> {
+        self.clear_halt(self.ep_out)
     }
 
     /// "Reset Recovery" from the Bulk-Only specification: resets the transport

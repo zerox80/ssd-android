@@ -1,6 +1,6 @@
 # SSD Reader
 
-A small Android app that reads exFAT USB drives **without root**, even when Android itself refuses to mount them. It has its own read-only USB and exFAT driver, written in Rust.
+A small Android app that opens exFAT USB drives **without root**, even when Android itself refuses to mount them. It can also add new files and folders. It has its own USB and exFAT driver, written in Rust.
 
 ## Why
 
@@ -13,7 +13,10 @@ SSD Reader bypasses the system mount. It talks to the drive through Android's US
 
 ## Safety and privacy
 
-- **Read-only by design.** The core only knows SCSI commands that read. The interface to the USB device has no function for sending data blocks to the drive.
+- **Read-only until you allow more.** The app sends no write command to the drive before you tap **Allow writing**.
+- **Existing files stay as they are.** With writing allowed, you can create folders and save new files. The app has no code to delete or rename anything, and it refuses to change files that already have content.
+- **Checks before it writes.** The app first checks the whole file system. If anything is inconsistent, the drive stays read-only.
+- **Ordered changes.** A new file's data is written before the entry that makes it visible. The tests simulate pulling the plug after every write command and check that all existing files are intact.
 - **No permissions.** The app requests none, so it has no internet access. You only confirm access to the USB drive.
 - **No third-party libraries.** Neither the Rust core nor the Java code has external dependencies.
 - **Leaves mounted drives alone.** If Android has already mounted a USB drive, the app does not take it away.
@@ -27,7 +30,10 @@ Get the APK from the [releases page](https://github.com/zerox80/ssd-android/rele
 1. Plug in the drive and open SSD Reader.
 2. Tap **Open drive** and allow USB access. If the drive was just plugged in, the app first waits for Android's own check to finish.
 3. Tap **Open in Files**. The drive also shows up in the file picker of other apps.
-4. Tap **Disconnect** before you unplug it.
+4. To save files on the drive, tap **Allow writing**. The app remembers this until you switch back.
+5. Tap **Disconnect** before you unplug the drive.
+
+Back up important files before you allow writing. This feature is new.
 
 Do not tap "Format" or "Set up" in Android's own notification. That can erase the drive.
 
@@ -35,8 +41,12 @@ Do not tap "Format" or "Set up" in Android's own notification. That can erase th
 
 Early version. It opens a 1.2 TB exFAT partition on a Samsung T7 with a Pixel 9 (Android 17) in about 0.4 seconds. Read speed with large files has not been measured yet. Other drives and phones are untested.
 
+Writing has been tested with a simulated drive and with image files on a Pixel 9, up to 1.2 TB. `fsck.exfat` 1.3.2 and 1.4.5 found no errors in them afterwards. On the Samsung T7, the app then saved several hundred files (1.3 GB in total) without an error, at about 45 MB/s. That drive has not been checked with `fsck.exfat` or Windows since.
+
 Known limits:
 
+- No deleting, renaming or changing of existing files.
+- A new file can be written once. After it has been closed, it cannot be changed.
 - exFAT only. If a drive has several exFAT partitions, the app opens the largest one.
 - Logical partitions inside an extended MBR partition are not supported.
 - The drive must support USB Bulk-Only Transport, which almost all do.
@@ -64,16 +74,17 @@ cd core
 cargo test
 ```
 
-They use a simulated USB drive that fails the test if any command other than a read arrives.
+They use a simulated USB drive. `core/tests/fsck.rs` compares the results with `fsck.exfat` on Linux or Android; how to run it is described in the file.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `core/src/scsi.rs` | USB mass storage protocol, read commands only |
+| `core/src/scsi.rs` | USB mass storage protocol |
 | `core/src/usbfs.rs` | USB access through Android's file descriptor |
 | `core/src/partition.rs` | GPT and MBR |
-| `core/src/exfat.rs` | exFAT file system |
+| `core/src/exfat.rs` | Reading exFAT |
+| `core/src/write.rs` | Checking exFAT and creating files and folders |
 | `core/src/jni.rs` | Bridge between Java and Rust |
 | `app/` | Android app and the documents provider for the Files app |
 

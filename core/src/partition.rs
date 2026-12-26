@@ -1,6 +1,6 @@
 //! Finding partitions: GPT (including its backup), MBR, or a drive without a table.
 
-use crate::{block::BlockRead, block::Region, exfat, le32, le64, Error, Result};
+use crate::{block::BlockDev, block::Region, exfat, le32, le64, Error, Result};
 use std::sync::Arc;
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -13,7 +13,7 @@ pub fn crc32(data: &[u8]) -> u32 {
     })
 }
 
-fn read(dev: &Arc<dyn BlockRead>, lba: u64, bytes: usize) -> Result<Vec<u8>> {
+fn read(dev: &Arc<dyn BlockDev>, lba: u64, bytes: usize) -> Result<Vec<u8>> {
     let bs = dev.block_size() as usize;
     let mut buf = vec![0u8; bytes.div_ceil(bs) * bs];
     dev.read_blocks(lba, &mut buf)?;
@@ -21,7 +21,7 @@ fn read(dev: &Arc<dyn BlockRead>, lba: u64, bytes: usize) -> Result<Vec<u8>> {
 }
 
 /// `(first block, number of blocks)` for each used entry.
-fn gpt(dev: &Arc<dyn BlockRead>, header_lba: u64) -> Result<Vec<(u64, u64)>> {
+fn gpt(dev: &Arc<dyn BlockDev>, header_lba: u64) -> Result<Vec<(u64, u64)>> {
     let bad = || Error::Format("The GPT partition table is damaged".into());
     let mut h = read(dev, header_lba, 512)?;
     let size = le32(&h, 12) as usize;
@@ -51,7 +51,7 @@ fn gpt(dev: &Arc<dyn BlockRead>, header_lba: u64) -> Result<Vec<(u64, u64)>> {
         .collect())
 }
 
-fn partitions(dev: &Arc<dyn BlockRead>) -> Result<Vec<(u64, u64)>> {
+fn partitions(dev: &Arc<dyn BlockDev>) -> Result<Vec<(u64, u64)>> {
     let mbr = read(dev, 0, 512)?;
     if exfat::is_boot_sector(&mbr) {
         return Ok(vec![(0, dev.block_count())]);
@@ -75,7 +75,7 @@ fn partitions(dev: &Arc<dyn BlockRead>) -> Result<Vec<(u64, u64)>> {
 
 /// Finds the largest exFAT partition. Only the first block of every other
 /// partition is looked at.
-pub fn find_exfat(dev: &Arc<dyn BlockRead>) -> Result<Region> {
+pub fn find_exfat(dev: &Arc<dyn BlockDev>) -> Result<Region> {
     partitions(dev)?
         .into_iter()
         .filter(|&(first, blocks)| {

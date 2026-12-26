@@ -1,6 +1,6 @@
 //! Bridge to the Java class `local.ssdleser.Core`.
 
-use crate::{exfat::Entry, exfat::File, session::Session, usbfs::UsbFs};
+use crate::{exfat::Entry, exfat::File, session::Session, usbfs::UsbFs, write::NewFile, Error};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::os::fd::BorrowedFd;
@@ -56,11 +56,11 @@ struct Table<T> {
 }
 
 impl<T> Table<T> {
-    fn add(slot: &Mutex<Table<T>>, item: T) -> i64 {
+    fn add(slot: &Mutex<Table<T>>, item: Arc<T>) -> i64 {
         let mut t = slot.lock().unwrap_or_else(|e| e.into_inner());
         t.next += 1;
         let id = t.next;
-        t.items.insert(id, Arc::new(item));
+        t.items.insert(id, item);
         id
     }
     fn get(slot: &Mutex<Table<T>>, id: i64) -> Result<Arc<T>, String> {
@@ -83,6 +83,11 @@ fn files() -> &'static Mutex<Table<File>> {
     T.get_or_init(|| Mutex::new(Table { next: 0, items: HashMap::new() }))
 }
 
+fn new_files() -> &'static Mutex<Table<NewFile>> {
+    static T: OnceLock<Mutex<Table<NewFile>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(Table { next: 0, items: HashMap::new() }))
+}
+
 /// Runs `f` and turns errors and panics into an IOException.
 unsafe fn guard<T>(env: Env, fallback: T, f: impl FnOnce() -> Result<T, String>) -> T {
     match catch_unwind(AssertUnwindSafe(f)) {
@@ -92,7 +97,7 @@ unsafe fn guard<T>(env: Env, fallback: T, f: impl FnOnce() -> Result<T, String>)
             fallback
         }
         Err(_) => {
-            throw(env, "Internal error in the reading core");
+            throw(env, "Internal error in the core");
             fallback
         }
     }
@@ -123,13 +128,16 @@ unsafe extern "system" fn Java_local_ssdleser_Core_open(
         let fd = BorrowedFd::borrow_raw(fd);
         let pipe = UsbFs::new(fd, interface as u8, ep_in as u8, ep_out as u8).map_err(|e| e.to_string())?;
         let s = Session::open(pipe, max_transfer.max(4096) as usize).map_err(|e| e.to_string())?;
-        Ok(Table::add(sessions(), s))
+        Ok(Table::add(sessions(), Arc::new(s)))
     })
 }
 
 #[no_mangle]
 unsafe extern "system" fn Java_local_ssdleser_Core_close(env: Env, _: Obj, id: i64) {
     guard(env, (), || {
+        if let Ok(s) = Table::get(sessions(), id) {
+            s.close();
+        }
         Table::remove(sessions(), id);
         Ok(())
     })
@@ -175,7 +183,7 @@ unsafe extern "system" fn Java_local_ssdleser_Core_openFile(env: Env, _: Obj, id
     guard(env, 0, || {
         let s = Table::get(sessions(), id)?;
         let f = s.volume.open_file(&text(bytes_from(env, path))?).map_err(|e| e.to_string())?;
-        Ok(Table::add(files(), f))
+        Ok(Table::add(files(), Arc::new(f)))
     })
 }
 
@@ -199,5 +207,127 @@ unsafe extern "system" fn Java_local_ssdleser_Core_read(
         let n = f.read_at(offset, &mut buf).map_err(|e| e.to_string())?;
         call!(env, SET_BYTE_ARRAY_REGION, fn(Obj, i32, i32, *const u8), array, 0, n as i32, buf.as_ptr());
         Ok(n as i32)
+    })
+}
+
+// ---- Writing ----
+
+/// Checks the file system, which can take a while, and then allows writing.
+/// Returns the number of clusters that are marked as used for no reason.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_enableWriting(env: Env, _: Obj, id: i64) -> i32 {
+    guard(env, 0, || {
+        let s = Table::get(sessions(), id)?;
+        s.volume.enable_writing().map(|n| n as i32).map_err(|e| e.to_string())
+    })
+}
+
+/// Number of folders checked so far.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_checkedFolders(env: Env, _: Obj, id: i64) -> i32 {
+    guard(env, 0, || Ok(Table::get(sessions(), id)?.volume.checked_folders() as i32))
+}
+
+/// Free space in bytes, or -1 while writing is off.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_freeSpace(env: Env, _: Obj, id: i64) -> i64 {
+    guard(env, -1, || Ok(Table::get(sessions(), id)?.volume.free_space().map_or(-1, |n| n as i64)))
+}
+
+/// Number of files that are still being written.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_openWriters(env: Env, _: Obj, id: i64) -> i32 {
+    guard(env, 0, || Ok(Table::get(sessions(), id)?.volume.open_writers() as i32))
+}
+
+/// Saves everything and turns writing off.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_finish(env: Env, _: Obj, id: i64) {
+    guard(env, (), || Table::get(sessions(), id)?.volume.finish().map_err(|e| e.to_string()))
+}
+
+/// Creates an empty file or folder. Returns its name, or null if it exists.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_create(
+    env: Env, _: Obj, id: i64, parent: Obj, name: Obj, is_dir: u8,
+) -> Obj {
+    guard(env, std::ptr::null_mut(), || {
+        let s = Table::get(sessions(), id)?;
+        let (parent, name) = (text(bytes_from(env, parent))?, text(bytes_from(env, name))?);
+        match s.volume.create(&parent, &name, is_dir != 0) {
+            Ok(name) => Ok(bytes_to(env, name.as_bytes())),
+            Err(Error::Exists(_)) => Ok(std::ptr::null_mut()),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+/// Opens an empty file for writing.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_openNew(env: Env, _: Obj, id: i64, path: Obj) -> i64 {
+    guard(env, 0, || {
+        let s = Table::get(sessions(), id)?;
+        let f = s.volume.open_new(&text(bytes_from(env, path))?).map_err(|e| e.to_string())?;
+        Ok(Table::add(new_files(), f))
+    })
+}
+
+/// Returns false if the drive is full.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_write(
+    env: Env, _: Obj, id: i64, offset: i64, array: Obj, len: i32,
+) -> u8 {
+    guard(env, 0, || {
+        let f = Table::get(new_files(), id)?;
+        let offset = u64::try_from(offset).map_err(|_| "Invalid position")?;
+        let room = call!(env, GET_ARRAY_LENGTH, fn(Obj) -> i32, array);
+        if len < 0 || len > room {
+            return Err("Invalid length".into());
+        }
+        let mut buf = vec![0u8; len as usize];
+        call!(env, GET_BYTE_ARRAY_REGION, fn(Obj, i32, i32, *mut u8), array, 0, len, buf.as_mut_ptr());
+        match f.write_at(offset, &buf) {
+            Ok(()) => Ok(1),
+            Err(Error::Full) => Ok(0),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_readNew(
+    env: Env, _: Obj, id: i64, offset: i64, array: Obj, len: i32,
+) -> i32 {
+    guard(env, -1, || {
+        let f = Table::get(new_files(), id)?;
+        let offset = u64::try_from(offset).map_err(|_| "Invalid position")?;
+        let room = call!(env, GET_ARRAY_LENGTH, fn(Obj) -> i32, array);
+        let mut buf = vec![0u8; len.clamp(0, room.max(0)) as usize];
+        let n = f.read_at(offset, &mut buf).map_err(|e| e.to_string())?;
+        call!(env, SET_BYTE_ARRAY_REGION, fn(Obj, i32, i32, *const u8), array, 0, n as i32, buf.as_ptr());
+        Ok(n as i32)
+    })
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_newSize(env: Env, _: Obj, id: i64) -> i64 {
+    guard(env, 0, || Ok(Table::get(new_files(), id)?.size() as i64))
+}
+
+/// Puts everything written so far safely on the drive.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_sync(env: Env, _: Obj, id: i64) {
+    guard(env, (), || Table::get(new_files(), id)?.sync().map_err(|e| e.to_string()))
+}
+
+/// Saves the file and closes it in any case.
+#[no_mangle]
+unsafe extern "system" fn Java_local_ssdleser_Core_closeNew(env: Env, _: Obj, id: i64) {
+    guard(env, (), || {
+        let f = Table::get(new_files(), id)?;
+        let r = f.sync().map_err(|e| e.to_string());
+        drop(f);
+        Table::remove(new_files(), id);
+        r
     })
 }

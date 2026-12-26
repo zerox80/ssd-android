@@ -1,7 +1,8 @@
-//! Read-only access to exFAT partitions on USB drives.
+//! Access to exFAT partitions on USB drives.
 //!
-//! There is no write path in this crate: [`scsi::Pipe`] can only send 31-byte
-//! command blocks, and [`scsi`] only knows SCSI commands that read.
+//! A drive is read-only until [`exfat::Volume::enable_writing`] has checked the
+//! whole file system. After that, new files and folders can be created. There
+//! is no code that deletes, renames or overwrites what is already there.
 
 pub mod block;
 pub mod exfat;
@@ -10,6 +11,7 @@ pub mod scsi;
 pub mod session;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod usbfs;
+pub mod write;
 #[cfg(target_os = "android")]
 mod jni;
 
@@ -22,12 +24,19 @@ pub enum Error {
     /// Unexpected or damaged structures on the drive.
     Format(String),
     NotFound(String),
+    Exists(String),
+    /// No space left.
+    Full,
+    /// The request is not allowed, nothing was changed.
+    Refused(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Device(m) | Error::Format(m) => f.write_str(m),
+            Error::Device(m) | Error::Format(m) | Error::Refused(m) => f.write_str(m),
+            Error::Exists(p) => write!(f, "Already exists: {p}"),
+            Error::Full => f.write_str("There is not enough space on the drive"),
             Error::NotFound(p) => write!(f, "Not found: {p}"),
         }
     }
